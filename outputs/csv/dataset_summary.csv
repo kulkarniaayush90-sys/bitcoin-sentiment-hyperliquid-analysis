@@ -1,0 +1,9 @@
+metric,value
+Total trades,"211,224"
+Accounts,32
+Symbols,246
+Trade date range,2023-05-01 to 2025-05-01
+Sentiment date range,2018-02-01 to 2025-05-02
+Sentiment classes,"Extreme Fear, Fear, Neutral, Greed, Extreme Greed"
+Matched rows,"211,218"
+Unmatched rows,6

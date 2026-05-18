@@ -1,0 +1,2 @@
+test,f_statistic,anova_p_value,permutation_p_value,interpretation
+One-way ANOVA permutation test,2.669005300270112,0.03171566258258038,0.043,The permutation-based ANOVA suggests that average daily profitability differs across sentiment regimes.
