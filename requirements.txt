@@ -1,6 +1,7 @@
-pandas>=2.0
+pandas>=2.0,<3
 matplotlib>=3.8
-numpy>=1.26
+numpy>=1.26,<3
 scipy>=1.11
-seaborn>=0.13
 reportlab>=4.0
+
+# Dev / tests (optional): pip install pytest

@@ -17,6 +17,16 @@ import pandas as pd
 from scipy import stats
 from matplotlib.backends.backend_pdf import PdfPages
 
+from src.metrics import (
+    coin_segment_summary,
+    extended_statistical_tests,
+    lag_vs_same_day_comparison,
+    max_drawdown_by_regime_streak,
+    merge_with_sentiment,
+    robustness_comparison,
+    trade_direction_summary,
+)
+
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BASE_DIR.parent
@@ -121,6 +131,48 @@ FIGURE_METADATA = [
         "caption": "Average PnL, standard deviation, and Sharpe-like ratio across sentiment buckets.",
         "interpretation": "This chart compares raw performance with variability-adjusted metrics so the strongest regime can be judged on both return and stability.",
     },
+    {
+        "key": "cumulative_pnl_regime_shading",
+        "filename": "cumulative_pnl_regime_shading.png",
+        "title": "Cumulative Net PnL with Sentiment Regime Shading",
+        "caption": "Equity curve with background shading by same-day Fear & Greed classification.",
+        "interpretation": "Shows when aggregate trader PnL accumulated relative to market sentiment states.",
+    },
+    {
+        "key": "median_iqr_by_sentiment",
+        "filename": "median_iqr_by_sentiment.png",
+        "title": "Median Net PnL and IQR by Sentiment",
+        "caption": "Median and interquartile range of trade-level net PnL per regime (less sensitive to whales than means).",
+        "interpretation": "Medians near zero with wide IQRs indicate skewed, whale-influenced distributions.",
+    },
+    {
+        "key": "same_day_vs_lag_sentiment",
+        "filename": "same_day_vs_lag_sentiment.png",
+        "title": "Same-Day vs Lag-1 Sentiment (Avg Net PnL)",
+        "caption": "Average net PnL per trade using same-day labels vs prior-day sentiment (avoids intraday lookahead).",
+        "interpretation": "A large gap suggests same-day joins may overstate predictability.",
+    },
+    {
+        "key": "robustness_buy_sell",
+        "filename": "robustness_buy_sell.png",
+        "title": "BUY vs SELL Robustness (Full vs Ex-Top-3 Accounts)",
+        "caption": "Extreme Greed SELL edge compared after removing the three largest PnL accounts.",
+        "interpretation": "If the pattern collapses, conclusions should not be generalized to all traders.",
+    },
+    {
+        "key": "btc_vs_non_btc",
+        "filename": "btc_vs_non_btc.png",
+        "title": "BTC vs Non-BTC Average Net PnL by Sentiment",
+        "caption": "Performance split by whether the traded coin is BTC.",
+        "interpretation": "Bitcoin sentiment may align more with BTC exposure than with altcoin trades.",
+    },
+    {
+        "key": "activity_by_sentiment",
+        "filename": "activity_by_sentiment.png",
+        "title": "Trade Activity and Average Size by Sentiment",
+        "caption": "Trade counts and average USD size per sentiment regime.",
+        "interpretation": "Separates whether traders trade more or larger during certain sentiment states.",
+    },
 ]
 
 FIGURE_LOOKUP = {item["key"]: item for item in FIGURE_METADATA}
@@ -157,6 +209,12 @@ class AnalysisResult:
     volatility_summary: pd.DataFrame
     dataset_summary: pd.DataFrame
     statistical_test: pd.DataFrame
+    merged_lag1: pd.DataFrame
+    lag_comparison: pd.DataFrame
+    robustness_summary: pd.DataFrame
+    coin_summary: pd.DataFrame
+    hyperliquid_direction_summary: pd.DataFrame
+    activity_summary: pd.DataFrame
     quality_notes: list[str]
 
 
@@ -319,7 +377,7 @@ def load_trade_data(path: Path) -> tuple[pd.DataFrame, list[str]]:
         fail("The trade dataset has no usable rows after cleaning.")
 
     frame["net_pnl"] = frame["Closed PnL"] - frame["Fee"]
-    frame["win"] = frame["Closed PnL"] > 0
+    frame["win"] = frame["net_pnl"] > 0
     frame["trade_date"] = frame["trade_date"].dt.floor("D")
     frame = frame.sort_values(["trade_date", "Account", "Coin"]).reset_index(drop=True)
     return frame, notes
@@ -361,16 +419,9 @@ def load_sentiment_data(path: Path) -> tuple[pd.DataFrame, list[str]]:
     return frame, notes
 
 
-def merge_data(trade: pd.DataFrame, sentiment: pd.DataFrame) -> pd.DataFrame:
-    """Join trade rows to the daily sentiment label."""
-    merged = trade.merge(
-        sentiment[["sentiment_date", "value", "classification"]],
-        left_on="trade_date",
-        right_on="sentiment_date",
-        how="left",
-        indicator=True,
-    )
-    return merged
+def merge_data(trade: pd.DataFrame, sentiment: pd.DataFrame, *, lag_days: int = 0) -> pd.DataFrame:
+    """Join trade rows to the daily sentiment label (optional lag in days)."""
+    return merge_with_sentiment(trade, sentiment, lag_days=lag_days)
 
 
 def compute_daily_metrics(merged: pd.DataFrame) -> pd.DataFrame:
@@ -547,7 +598,15 @@ def compute_sentiment_summary(merged: pd.DataFrame, daily: pd.DataFrame) -> pd.D
     summary["avg_rolling_vol_14d"] = daily_risk["avg_rolling_vol_14d"]
     summary["avg_rolling_vol_30d"] = daily_risk["avg_rolling_vol_30d"]
     summary["sharpe_like"] = safe_divide(summary["daily_mean_net_pnl"], summary["daily_std_net_pnl"])
-    summary["max_drawdown"] = daily_grouped["daily_net_pnl"].apply(compute_max_drawdown).reindex(SENTIMENT_ORDER)
+    summary["max_drawdown"] = max_drawdown_by_regime_streak(daily)
+    summary["account_equal_weight_avg_net_pnl"] = (
+        merged.dropna(subset=["classification"])
+        .groupby(["classification", "Account"], as_index=False)
+        .agg(account_avg=("net_pnl", "mean"))
+        .groupby("classification")["account_avg"]
+        .mean()
+        .reindex(SENTIMENT_ORDER)
+    )
     summary["risk_adjusted_return"] = safe_divide(summary["total_net_pnl"], summary["max_drawdown"].abs())
     return summary
 
@@ -640,9 +699,15 @@ def compute_persistence_analysis(daily: pd.DataFrame) -> pd.DataFrame:
 def build_analysis(trade: pd.DataFrame, sentiment: pd.DataFrame, quality_notes: list[str]) -> AnalysisResult:
     """Create all analysis tables from the cleaned inputs."""
     merged = merge_data(trade, sentiment)
+    merged_lag1 = merge_data(trade, sentiment, lag_days=1)
     unmatched = int(merged["_merge"].eq("left_only").sum())
     if unmatched:
         quality_notes = quality_notes + [f"{unmatched} trade rows did not match any sentiment date."]
+    lag_unmatched = int(merged_lag1["_merge"].eq("left_only").sum())
+    if lag_unmatched:
+        quality_notes = quality_notes + [
+            f"{lag_unmatched} trade rows had no lag-1 sentiment match (first calendar days in range)."
+        ]
 
     daily = compute_daily_metrics(merged)
     sentiment_summary = compute_sentiment_summary(merged, daily)
@@ -661,7 +726,18 @@ def build_analysis(trade: pd.DataFrame, sentiment: pd.DataFrame, quality_notes: 
         .reindex(SENTIMENT_ORDER)
     )
     dataset_summary = compute_dataset_summary(trade, sentiment, merged)
-    statistical_test = one_way_anova_permutation(daily)
+    statistical_test = extended_statistical_tests(daily)
+    lag_comparison = lag_vs_same_day_comparison(merged, merged_lag1)
+    robustness_summary = robustness_comparison(merged)
+    coin_summary = coin_segment_summary(merged)
+    hyperliquid_direction_summary = trade_direction_summary(merged)
+    activity_summary = (
+        merged.dropna(subset=["classification"])
+        .groupby("classification")
+        .agg(trades=("net_pnl", "size"), avg_size_usd=("Size USD", "mean"))
+        .reindex(SENTIMENT_ORDER)
+        .reset_index()
+    )
 
     return AnalysisResult(
         trade=trade,
@@ -677,6 +753,12 @@ def build_analysis(trade: pd.DataFrame, sentiment: pd.DataFrame, quality_notes: 
         volatility_summary=volatility_summary,
         dataset_summary=dataset_summary,
         statistical_test=statistical_test,
+        merged_lag1=merged_lag1,
+        lag_comparison=lag_comparison,
+        robustness_summary=robustness_summary,
+        coin_summary=coin_summary,
+        hyperliquid_direction_summary=hyperliquid_direction_summary,
+        activity_summary=activity_summary,
         quality_notes=quality_notes,
     )
 
@@ -693,6 +775,12 @@ def save_csv_outputs(result: AnalysisResult, paths: OutputPaths) -> None:
     result.volatility_summary.to_csv(paths.csv / "volatility_summary.csv")
     result.dataset_summary.to_csv(paths.csv / "dataset_summary.csv", index=False)
     result.statistical_test.to_csv(paths.csv / "statistical_test.csv", index=False)
+    result.lag_comparison.to_csv(paths.csv / "lag_sentiment_comparison.csv", index=False)
+    result.robustness_summary.to_csv(paths.csv / "robustness_summary.csv", index=False)
+    result.coin_summary.to_csv(paths.csv / "coin_segment_summary.csv", index=False)
+    if not result.hyperliquid_direction_summary.empty:
+        result.hyperliquid_direction_summary.to_csv(paths.csv / "trade_direction_summary.csv", index=False)
+    result.activity_summary.to_csv(paths.csv / "activity_by_sentiment.csv", index=False)
 
 
 def _save_figure(fig: plt.Figure, path: Path | None) -> None:
@@ -924,6 +1012,130 @@ def figure_risk_adjusted_sentiment(result: AnalysisResult) -> plt.Figure:
     return fig
 
 
+def figure_cumulative_regime_shading(result: AnalysisResult) -> plt.Figure:
+    """Cumulative net PnL with sentiment regime background shading."""
+    daily = result.daily.dropna(subset=["classification"]).sort_values("trade_date").copy()
+    fig, ax = plt.subplots(figsize=(12, 5))
+    dates = daily["trade_date"]
+    for idx in range(len(daily)):
+        label = daily.iloc[idx]["classification"]
+        start = dates.iloc[idx]
+        end = dates.iloc[idx + 1] if idx + 1 < len(daily) else start + pd.Timedelta(days=1)
+        ax.axvspan(start, end, color=SENTIMENT_COLORS.get(label, "#e5e7eb"), alpha=0.18)
+    ax.plot(dates, daily["cumulative_net_pnl"], color="#0f766e", linewidth=2, zorder=3)
+    ax.set_title(FIGURE_LOOKUP["cumulative_pnl_regime_shading"]["title"])
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Cumulative Net PnL")
+    return fig
+
+
+def figure_median_iqr(result: AnalysisResult) -> plt.Figure:
+    """Median net PnL with IQR error bars by sentiment."""
+    frame = result.sentiment_summary.reset_index()
+    medians = []
+    iqrs = []
+    for label in SENTIMENT_ORDER:
+        pnl = result.merged.loc[result.merged["classification"] == label, "net_pnl"].dropna()
+        medians.append(pnl.median())
+        iqrs.append(pnl.quantile(0.75) - pnl.quantile(0.25))
+    fig, ax = plt.subplots(figsize=(10, 5))
+    x = range(len(SENTIMENT_ORDER))
+    ax.bar(
+        x,
+        medians,
+        yerr=iqrs,
+        capsize=4,
+        color=[SENTIMENT_COLORS[l] for l in SENTIMENT_ORDER],
+        alpha=0.85,
+    )
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(SENTIMENT_ORDER, rotation=20)
+    ax.axhline(0, color="#111827", linewidth=0.8)
+    ax.set_title(FIGURE_LOOKUP["median_iqr_by_sentiment"]["title"])
+    ax.set_ylabel("Median Net PnL (IQR bars)")
+    return fig
+
+
+def figure_same_day_vs_lag(result: AnalysisResult) -> plt.Figure:
+    """Side-by-side same-day vs lag-1 average net PnL."""
+    frame = result.lag_comparison.copy()
+    fig, ax = plt.subplots(figsize=(10, 5))
+    x = range(len(SENTIMENT_ORDER))
+    width = 0.38
+    ax.bar(
+        [i - width / 2 for i in x],
+        frame.set_index("classification").reindex(SENTIMENT_ORDER)["same_day_avg_net_pnl"],
+        width=width,
+        label="Same day",
+        color="#2563eb",
+    )
+    ax.bar(
+        [i + width / 2 for i in x],
+        frame.set_index("classification").reindex(SENTIMENT_ORDER)["lag1_avg_net_pnl"],
+        width=width,
+        label="Lag 1 day",
+        color="#94a3b8",
+    )
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(SENTIMENT_ORDER, rotation=20)
+    ax.legend()
+    ax.set_title(FIGURE_LOOKUP["same_day_vs_lag_sentiment"]["title"])
+    ax.set_ylabel("Avg Net PnL per Trade")
+    return fig
+
+
+def figure_robustness_buy_sell(result: AnalysisResult) -> plt.Figure:
+    """Extreme Greed BUY/SELL: full sample vs excluding top 3 accounts."""
+    rob = result.robustness_summary
+    subset = rob[rob["classification"] == "Extreme Greed"]
+    fig, ax = plt.subplots(figsize=(8, 5))
+    labels = ["BUY\n(full)", "SELL\n(full)", "BUY\n(ex-top-3)", "SELL\n(ex-top-3)"]
+    values = []
+    for sample, side in [("full_sample", "BUY"), ("full_sample", "SELL"), ("ex_top_3_accounts", "BUY"), ("ex_top_3_accounts", "SELL")]:
+        row = subset[(subset["sample"] == sample) & (subset["Side"] == side)]
+        values.append(row["avg_net_pnl"].iloc[0] if len(row) else 0.0)
+    colors = ["#2563eb", "#ef4444", "#93c5fd", "#fca5a5"]
+    ax.bar(labels, values, color=colors)
+    ax.axhline(0, color="#111827", linewidth=0.8)
+    ax.set_title(FIGURE_LOOKUP["robustness_buy_sell"]["title"])
+    ax.set_ylabel("Avg Net PnL")
+    return fig
+
+
+def figure_btc_vs_non_btc(result: AnalysisResult) -> plt.Figure:
+    """BTC vs non-BTC average net PnL by sentiment."""
+    coin = result.coin_summary
+    pivot = coin.pivot(index="classification", columns="segment", values="avg_net_pnl").reindex(SENTIMENT_ORDER)
+    fig, ax = plt.subplots(figsize=(10, 5))
+    x = range(len(SENTIMENT_ORDER))
+    width = 0.38
+    if "BTC" in pivot.columns:
+        ax.bar([i - width / 2 for i in x], pivot["BTC"], width=width, label="BTC", color="#f59e0b")
+    if "Non-BTC" in pivot.columns:
+        ax.bar([i + width / 2 for i in x], pivot["Non-BTC"], width=width, label="Non-BTC", color="#64748b")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(SENTIMENT_ORDER, rotation=20)
+    ax.legend()
+    ax.set_title(FIGURE_LOOKUP["btc_vs_non_btc"]["title"])
+    ax.set_ylabel("Avg Net PnL")
+    return fig
+
+
+def figure_activity_by_sentiment(result: AnalysisResult) -> plt.Figure:
+    """Trade count and average size by sentiment."""
+    act = result.activity_summary.set_index("classification").reindex(SENTIMENT_ORDER)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
+    axes[0].bar(SENTIMENT_ORDER, act["trades"], color=[SENTIMENT_COLORS[l] for l in SENTIMENT_ORDER])
+    axes[0].set_title("Trade Count")
+    axes[0].tick_params(axis="x", rotation=20)
+    axes[1].bar(SENTIMENT_ORDER, act["avg_size_usd"], color=[SENTIMENT_COLORS[l] for l in SENTIMENT_ORDER])
+    axes[1].set_title("Avg Size (USD)")
+    axes[1].tick_params(axis="x", rotation=20)
+    fig.suptitle(FIGURE_LOOKUP["activity_by_sentiment"]["title"], fontsize=14, fontweight="bold")
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    return fig
+
+
 def save_figures(result: AnalysisResult, paths: OutputPaths, save_plots: bool) -> dict[str, Path]:
     """Create all charts and optionally write them to disk."""
     saved_paths: dict[str, Path] = {}
@@ -940,6 +1152,12 @@ def save_figures(result: AnalysisResult, paths: OutputPaths, save_plots: bool) -
         "sentiment_persistence.png": figure_persistence,
         "top_10_accounts_pnl.png": figure_account_concentration,
         "risk_adjusted_sentiment.png": figure_risk_adjusted_sentiment,
+        "cumulative_pnl_regime_shading.png": figure_cumulative_regime_shading,
+        "median_iqr_by_sentiment.png": figure_median_iqr,
+        "same_day_vs_lag_sentiment.png": figure_same_day_vs_lag,
+        "robustness_buy_sell.png": figure_robustness_buy_sell,
+        "btc_vs_non_btc.png": figure_btc_vs_non_btc,
+        "activity_by_sentiment.png": figure_activity_by_sentiment,
     }
 
     for meta in FIGURE_METADATA:
@@ -1001,11 +1219,13 @@ def build_toc_md() -> str:
     """Create a markdown table of contents."""
     entries = [
         ("Executive Summary", "#executive-summary"),
+        ("Research Questions", "#research-questions"),
         ("Dataset Summary", "#dataset-summary"),
         ("Methodology", "#methodology"),
         ("Key Findings", "#key-findings"),
+        ("Robustness Checks", "#robustness-checks"),
         ("Risk-Adjusted Comparison", "#risk-adjusted-comparison"),
-        ("Statistical Test", "#statistical-test"),
+        ("Statistical Tests", "#statistical-tests"),
         ("Visualizations", "#visualizations"),
         ("Conclusion", "#conclusion"),
         ("Future Work", "#future-work"),
@@ -1051,8 +1271,9 @@ Dataset scope: {dataset_summary.loc[0, 'value']} trade rows, {dataset_summary.lo
 - `Extreme Greed` produced the strongest average trade PnL at `{summary.loc['Extreme Greed', 'avg_pnl']:,.2f}` per trade.
 - The strongest risk-adjusted bucket was `{best_sharpe}` in this sample, indicating that raw profitability should be interpreted alongside volatility and drawdown.
 - The strongest average PnL bucket was `{best_bucket}`, reinforcing that the raw-return leader is not always the same as the most stable regime.
-- SELL performance improved materially during greed-heavy regimes, especially in `Extreme Greed`.
+- SELL performance improved during greed regimes in the **full** sample, but weakens after excluding top accounts (see robustness chart).
 - Trade outcomes were concentrated: the top 10 accounts accounted for `{top_ten_share:.1%}` of total PnL.
+- Lag-1 sentiment and BTC-only splits are included to stress-test headline conclusions.
 
 **High-level interpretation**
 The sample suggests that sentiment is informative as a descriptive regime signal, but not as a standalone trading rule. The most defensible reading is that market stress and enthusiasm coincide with different directional and risk characteristics, while account-level concentration and regime persistence materially shape the observed results.
@@ -1071,12 +1292,13 @@ def build_methodology_md() -> str:
     return """## Methodology
 - Cleaned timestamps in both datasets and aligned all records to daily dates.
 - Converted trade PnL, fee, and size fields to numeric types and removed unusable rows.
-- Joined daily sentiment labels to trade records using the trade date.
-- Aggregated trade performance by sentiment regime, account, and day.
-- Calculated rolling 14-day and 30-day volatility, cumulative net PnL, and drawdown.
-- Estimated regime persistence by measuring consecutive days within the same sentiment state.
-- Measured sentiment transitions with a day-to-day transition matrix.
-- Ran a one-way ANOVA-style permutation test on daily net PnL by sentiment regime to assess whether differences were likely to be random.
+- Win rate uses net PnL after fees (`net_pnl > 0`), not gross closed PnL.
+- Joined daily Fear & Greed labels to trades (same-day and lag-1 prior day for lookahead checks).
+- Aggregated performance by sentiment regime, account, coin segment (BTC vs non-BTC), and Hyperliquid `Direction`.
+- Calculated rolling volatility, cumulative net PnL, and drawdown on the full daily equity curve.
+- Regime-level drawdown uses worst drawdown within each **contiguous** sentiment streak (not scrambled calendar days).
+- Ran ANOVA, permutation ANOVA, and Kruskal-Wallis on daily net PnL; reported max |Cohen's d| as effect size.
+- Stress-tested greed-era SELL strength after excluding the top three PnL accounts.
 """
 
 
@@ -1086,20 +1308,29 @@ def build_key_findings_md(result: AnalysisResult) -> str:
     direction_summary = result.direction_summary
     top_account = result.account_summary.head(1)
     top_ten_share = result.account_summary.head(10)["pnl"].sum() / result.account_summary["pnl"].sum()
-    extreme_greed_sell = direction_summary[
-        (direction_summary["classification"] == "Extreme Greed") & (direction_summary["Side"] == "SELL")
-    ]["avg_pnl"].iloc[0]
-    greed_sell = direction_summary[
-        (direction_summary["classification"] == "Greed") & (direction_summary["Side"] == "SELL")
-    ]["avg_pnl"].iloc[0]
+    rob = result.robustness_summary
+    greed_sell = rob[
+        (rob["classification"] == "Greed") & (rob["Side"] == "SELL") & (rob["sample"] == "full_sample")
+    ]["avg_net_pnl"].iloc[0]
+    extreme_greed_sell = rob[
+        (rob["classification"] == "Extreme Greed") & (rob["Side"] == "SELL") & (rob["sample"] == "full_sample")
+    ]["avg_net_pnl"].iloc[0]
+
+    best_sharpe = sentiment_summary["sharpe_like"].idxmax()
+    eg_sell_full = rob[
+        (rob["classification"] == "Extreme Greed") & (rob["Side"] == "SELL") & (rob["sample"] == "full_sample")
+    ]["avg_net_pnl"].iloc[0]
+    eg_sell_ex = rob[
+        (rob["classification"] == "Extreme Greed") & (rob["Side"] == "SELL") & (rob["sample"] == "ex_top_3_accounts")
+    ]["avg_net_pnl"].iloc[0]
 
     return f"""## Key Findings
-1. `Extreme Greed` exhibited the highest average trade PnL in the sample at `{sentiment_summary.loc['Extreme Greed', 'avg_pnl']:,.2f}`.
-2. `Extreme Greed` also showed the strongest Sharpe-like profile among the sentiment buckets, suggesting a more favorable balance between return and day-level variability in this sample.
-3. Contrarian behavior outperformed within the analyzed period, particularly when trades aligned against exuberant sentiment.
-4. SELL trades were notably stronger in greed regimes, with average PnL of `{greed_sell:,.2f}` in `Greed` and `{extreme_greed_sell:,.2f}` in `Extreme Greed`.
-5. Account-level concentration was material: the largest account generated `{top_account.iloc[0]['pnl']:,.2f}` in total PnL, while the top 10 accounts contributed `{top_ten_share:.1%}` of total PnL.
-6. Median trade PnL remained close to zero across sentiment buckets, which indicates that the distribution contains a mix of small outcomes and a smaller number of larger winners and losers.
+1. `Extreme Greed` exhibited the highest average trade PnL in the sample at `{sentiment_summary.loc['Extreme Greed', 'avg_pnl']:,.2f}` (mean-driven; medians stay near zero).
+2. `{best_sharpe}` showed the strongest day-level Sharpe-like ratio (`{sentiment_summary.loc[best_sharpe, 'sharpe_like']:.2f}`), not `Extreme Greed` — raw return and stability diverge.
+3. SELL trades were stronger in greed regimes (avg net PnL `{greed_sell:,.2f}` in `Greed`, `{extreme_greed_sell:,.2f}` in `Extreme Greed`), but after excluding the top 3 accounts Extreme Greed SELL avg net PnL fell to `{eg_sell_ex:,.2f}` from `{eg_sell_full:,.2f}`.
+4. Account-level concentration was material: the largest account generated `{top_account.iloc[0]['pnl']:,.2f}` in total PnL; top 10 accounts contributed `{top_ten_share:.1%}` of total PnL.
+5. Lag-1 sentiment labeling changes regime rankings versus same-day joins — see robustness section (reduces intraday lookahead concern).
+6. Median trade net PnL remained close to zero across buckets; outcomes are skewed with whale-driven tails.
 """
 
 
@@ -1121,13 +1352,60 @@ The table below compares the raw return profile with outcome dispersion across s
 """
 
 
+def build_research_questions_md() -> str:
+    """Align the report with the assignment-style research questions."""
+    return """## Research Questions
+| Question | Answer in this sample |
+| -------- | --------------------- |
+| Does sentiment relate to trader performance? | **Partially, descriptively.** Regime means differ; permutation ANOVA on daily net PnL is near the 5% threshold. Effect sizes are modest. |
+| Is the relationship causal / tradable? | **Not established.** Same-day joins can inflate signal; lag-1 labels weaken patterns. No out-of-sample or cost model. |
+| Is it actionable? | **Not as a standalone rule.** Extreme Greed SELL strength largely shrinks after removing top accounts. Concentration dominates. |
+| What should a desk do next? | Segment by account and coin, paper-trade lagged sentiment features, and validate on held-out dates. |
+"""
+
+
+def build_robustness_md(result: AnalysisResult) -> str:
+    """Summarize lag, whale-exclusion, and coin splits."""
+    lag_table = dataframe_to_markdown_table(result.lag_comparison.round(2))
+    rob = result.robustness_summary
+    eg = rob[rob["classification"] == "Extreme Greed"].pivot(index="Side", columns="sample", values="avg_net_pnl").round(2)
+    coin_table = dataframe_to_markdown_table(
+        result.coin_summary.pivot(index="classification", columns="segment", values="avg_net_pnl")
+        .reindex(SENTIMENT_ORDER)
+        .round(2)
+        .reset_index()
+    )
+    return f"""## Robustness Checks
+
+### Lag-1 vs same-day sentiment
+Trades matched to **prior-day** sentiment reduce same-day lookahead (Fear & Greed is daily; intraday trades may not know the closing label).
+
+{lag_table}
+
+### Extreme Greed BUY/SELL — full sample vs ex-top-3 accounts
+{dataframe_to_markdown_table(eg.reset_index())}
+
+### BTC vs non-BTC (avg net PnL per trade)
+{coin_table}
+"""
+
+
 def build_statistical_test_md(result: AnalysisResult) -> str:
     """Render the statistical test section."""
     test = result.statistical_test.round(4)
-    return f"""## Statistical Test
+    perm_row = result.statistical_test.loc[
+        result.statistical_test["test"] == "Permutation ANOVA F-test", "p_value"
+    ]
+    perm_p = float(perm_row.iloc[0]) if len(perm_row) else float("nan")
+    note = (
+        "Daily net PnL differs across regimes at ~5% under permutation ANOVA."
+        if perm_p < 0.05
+        else "Tests do not strongly reject equal daily net PnL across regimes at 5%."
+    )
+    return f"""## Statistical Tests
 {dataframe_to_markdown_table(test)}
 
-Interpretation: the test compares daily net PnL distributions across sentiment regimes. The ANOVA p-value gives a conventional significance check, while the permutation p-value provides a lightweight robustness check against random label assignment.
+**Summary:** {note} Report Cohen's d alongside p-values; with ~5 buckets and persistent regimes, treat significance as suggestive only.
 """
 
 
@@ -1166,11 +1444,26 @@ def build_future_work_md() -> str:
 def build_limitations_md() -> str:
     """Summarize analytical limitations."""
     return """## Limitations
-- Historical bias: the analysis reflects the sample period only.
-- No slippage or execution latency is modeled.
-- Correlation does not imply causation.
-- Daily aggregation can mask intraday behavior.
-- Some trade rows do not align with the sentiment calendar and are excluded from sentiment-linked summaries.
+- **Sample period only** — results are not out-of-sample validated.
+- **Account concentration** — a few wallets drive aggregate PnL; population inference is weak.
+- **Same-day sentiment join** — may overstate predictability vs lag-1 labels (both reported).
+- **BTC sentiment on altcoins** — Fear & Greed targets Bitcoin; non-BTC trades may not align.
+- **Fees & win rate** — net PnL used for wins; slippage and funding not modeled.
+- **Drawdown** — regime drawdowns are within contiguous streaks; portfolio drawdown uses the full daily curve.
+- **Causality** — descriptive associations only; no instrument or event study.
+"""
+
+
+def _build_report_outputs_md(paths: OutputPaths) -> str:
+    """Report output paths relative to the project root when possible."""
+    try:
+        root = paths.root.relative_to(PROJECT_DIR)
+    except ValueError:
+        root = Path("outputs")
+    return f"""## Report Outputs
+- Charts: `{root / 'charts'}`
+- CSV exports: `{root / 'csv'}`
+- Reports: `{root / 'reports'}`
 """
 
 
@@ -1187,9 +1480,11 @@ def build_markdown_report(result: AnalysisResult, chart_paths: dict[str, Path], 
         build_title_page_md(),
         build_toc_md(),
         build_executive_summary_md(result, dataset_summary),
+        build_research_questions_md(),
         build_dataset_summary_md(dataset_summary),
         build_methodology_md(),
         build_key_findings_md(result),
+        build_robustness_md(result),
         build_risk_adjusted_md(result),
         """## Sentiment Summary
 {table}
@@ -1240,11 +1535,7 @@ Average 14-day rolling volatility is highest when sentiment is `{bucket}`.
         build_conclusion_md(result),
         build_future_work_md(),
         build_limitations_md(),
-        f"""## Report Outputs
-- Charts: `{paths.charts}`
-- CSV exports: `{paths.csv}`
-- Reports: `{paths.reports}`
-""",
+        _build_report_outputs_md(paths),
     ]
 
     report = "\n\n".join(report_parts)
@@ -1414,6 +1705,12 @@ def save_pdf_report(result: AnalysisResult, paths: OutputPaths) -> Path:
             "sentiment_persistence.png": figure_persistence,
         "top_10_accounts_pnl.png": figure_account_concentration,
         "risk_adjusted_sentiment.png": figure_risk_adjusted_sentiment,
+        "cumulative_pnl_regime_shading.png": figure_cumulative_regime_shading,
+        "median_iqr_by_sentiment.png": figure_median_iqr,
+        "same_day_vs_lag_sentiment.png": figure_same_day_vs_lag,
+        "robustness_buy_sell.png": figure_robustness_buy_sell,
+        "btc_vs_non_btc.png": figure_btc_vs_non_btc,
+        "activity_by_sentiment.png": figure_activity_by_sentiment,
         }
         for figure_number, meta in enumerate(FIGURE_METADATA, start=1):
             fig = figure_builders[meta["filename"]](result)
@@ -1435,14 +1732,17 @@ def print_summary(result: AnalysisResult) -> None:
     best_bucket = summary["avg_pnl"].idxmax()
     best_sharpe = summary["sharpe_like"].idxmax()
     top_account = result.account_summary.head(1).index[0]
-    p_value = result.statistical_test["permutation_p_value"].iloc[0]
+    perm = result.statistical_test.loc[
+        result.statistical_test["test"] == "Permutation ANOVA F-test", "p_value"
+    ]
+    perm_p = float(perm.iloc[0]) if len(perm) else float("nan")
 
     log(f"Trade rows analyzed: {len(result.merged):,}")
     log(f"Sentiment buckets: {', '.join(summary.index.tolist())}")
     log(f"Best average PnL bucket: {best_bucket}")
     log(f"Best Sharpe-like bucket: {best_sharpe}")
     log(f"Top account by PnL: {top_account}")
-    log(f"Sentiment ANOVA-style p-value: {p_value:.4f}")
+    log(f"Permutation ANOVA p-value (daily net PnL): {perm_p:.4f}")
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
